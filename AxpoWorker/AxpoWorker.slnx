@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="AxpoWorker.Test/AxpoWorker.Test.csproj" />
+  <Project Path="AxpoWorker/AxpoWorker.csproj" />
+</Solution>
