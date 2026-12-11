@@ -30,5 +30,5 @@
 *.log
 *.db
 .vs/
-.csv
+*.csv
 Publish/
