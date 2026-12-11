@@ -1,8 +1,5 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Text;
+﻿namespace AxpoWorker.Models;
 
-namespace AxpoWorker.Models
+public sealed record HourlyPosition(string LocalTime, double Volume, int Period)
 {
-    public sealed record HourlyPosition(string LocalTime, double Volume);
 }

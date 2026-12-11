@@ -32,7 +32,7 @@ namespace AxpoWorker.Test
             // Arrange
             var positions = new[]
             {
-                new HourlyPosition(localTime, volume)
+                new HourlyPosition(localTime, volume, 1)
             };
             var expected = $"Local Time,Volume{Environment.NewLine}{localTime},{expectedVolumeText}{Environment.NewLine}";
 
@@ -49,9 +49,9 @@ namespace AxpoWorker.Test
             // Arrange
             var positions = new[]
             {
-                new HourlyPosition("23:00", 150d),
-                new HourlyPosition("10:00", 80d),
-                new HourlyPosition("22:00", -20.5d)
+                new HourlyPosition("23:00", 150d, 1),
+                new HourlyPosition("10:00", 80d, 2),
+                new HourlyPosition("22:00", -20.5d, 3)
             };
             var expected = string.Join(
                 Environment.NewLine,

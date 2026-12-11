@@ -10,36 +10,62 @@ public sealed class Worker(
         WorkerSettings _options,
         ReportService _reportService) : BackgroundService
 {
-    private readonly TimeZoneInfo _londonTimeZone = TimeZoneInfo.FindSystemTimeZoneById("Europe/London");
-
-
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         ValidateOptions();
 
+        var interval = TimeSpan.FromMinutes(_options.MinutesInterval);
+        DateTimeOffset nextExecution = DateTime.UtcNow;
+
         _logger.LogInformation(
-            "Worker started. FolderPath={FolderPath}, MinutesInterval={MinutesInterval}", _options.FolderPath, _options.MinutesInterval);
-
-        await RunExtractSafelyAsync(stoppingToken);
-
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(_options.MinutesInterval));
+            "Worker started. FolderPath={FolderPath}, MinutesInterval={MinutesInterval}; first extract is immediate.",
+            _options.FolderPath,
+            _options.MinutesInterval);
 
         try
         {
-            while (await timer.WaitForNextTickAsync(stoppingToken))
+            while (!stoppingToken.IsCancellationRequested)
             {
-                _ = Task.Run(() => RunExtractSafelyAsync(stoppingToken), stoppingToken);
+                TimeSpan wait = nextExecution - DateTime.UtcNow;
+                if (wait > TimeSpan.Zero)
+                {
+                    await Task.Delay(wait, stoppingToken);
+                }
+
+                stoppingToken.ThrowIfCancellationRequested();
+
+                bool completed = await RunExtractSafelyAsync(nextExecution, stoppingToken);
+                if (!completed)
+                {
+                    if (stoppingToken.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
+                    _logger.LogWarning(
+                        "Scheduled extract at {NextExecution:O} remains pending after retries. Retrying it in {RetryDelay} before processing later scheduled extracts.",
+                        nextExecution,
+                        interval);
+                    await Task.Delay(interval, stoppingToken);
+                    continue;
+                }
+
+                nextExecution = nextExecution.Add(interval);
+                if (nextExecution <= DateTime.UtcNow)
+                {
+                    _logger.LogWarning(
+                        "Scheduled extracts are overdue. The next pending execution is {NextExecution:O}; pending executions will run sequentially.",
+                        nextExecution);
+                }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
-            _logger.LogInformation("Worker stopping gracefully.");
+            _logger.LogInformation("Worker stopping gracefully; the active extract was cancelled if still in progress.");
         }
         finally
         {
-            await DrainInFlightTasksAsync();
-            _extractLock.Dispose();
-            _logger.LogInformation("Worker stopped cleanly.");
+            _logger.LogInformation("Worker stopped.");
         }
     }
 
@@ -53,40 +79,44 @@ public sealed class Worker(
                 $"Configuration value 'MinutesInterval' ({_options.MinutesInterval}) must be greater than zero.");
     }
 
-    private async Task RunExtractSafelyAsync(CancellationToken stoppingToken)
+    private async Task<bool> RunExtractSafelyAsync(
+        DateTimeOffset scheduledExecution,
+        CancellationToken stoppingToken)
     {
-        DateTime londonNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _londonTimeZone);
-
-        DateTime tradeDate = londonNow.Hour >= 23
-            ? londonNow.Date.AddDays(1) // trades start next day
-            : londonNow.Date;
-
         const int maxRetries = 3;
 
         for (int attempt = 1; attempt <= maxRetries + 1; attempt++)
         {
-            if (stoppingToken.IsCancellationRequested)
-            {
-                return;
-            }
+            DateTime londonExtractTime = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, TimeZoneInfo.FindSystemTimeZoneById("Europe/London"));
+            DateTime tradeDate = londonExtractTime.Hour >= 23
+                ? londonExtractTime.Date.AddDays(1)
+                : londonExtractTime.Date;
 
             try
             {
                 _logger.LogInformation(
-                    "Starting extract at London time {LondonTime:yyyy-MM-dd HH:mm} for trade date {TradeDate:yyyy-MM-dd} (attempt {Attempt}).", londonNow, tradeDate, attempt);
+                    "Starting scheduled extract {ScheduledExecution:O} (London time {LondonTime:yyyy-MM-dd HH:mm}) for trade date {TradeDate:yyyy-MM-dd} (attempt {Attempt}).",
+                    scheduledExecution,
+                    londonExtractTime,
+                    tradeDate,
+                    attempt);
 
                 IReadOnlyList<HourlyPosition> positions = await _reportService
                     .GetReportAsync(tradeDate, stoppingToken);
 
                 string csvContent = positions.ToCsv();
-                string filePath = await SaveCsvAsync(_options.FolderPath, londonNow, csvContent, stoppingToken);
+                string filePath = await SaveCsvAsync(
+                    _options.FolderPath,
+                    londonExtractTime,
+                    csvContent,
+                    stoppingToken);
 
                 _logger.LogInformation("Extract completed successfully. File saved to {FilePath}.", filePath);
-                return;
+                return true;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
-                return;
+                return false;
             }
             catch (Exception ex) when (attempt <= maxRetries)
             {
@@ -96,26 +126,20 @@ public sealed class Worker(
                     "Extract attempt {Attempt} failed. Retrying in {DelaySeconds}s...",
                     attempt,
                     delaySeconds);
-
-                try
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(delaySeconds), stoppingToken);
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
+                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), stoppingToken);
             }
             catch (Exception ex)
             {
                 _logger.LogError(
                     ex,
-                    "Extract failed after {Attempts} attempts for London time {LondonTime:yyyy-MM-dd HH:mm}.",
+                    "Extract failed after {Attempts} attempts for scheduled execution {ScheduledExecution:O}. The execution remains pending.",
                     attempt,
-                    londonNow);
-                return;
+                    scheduledExecution);
+                return false;
             }
         }
+
+        return false;
     }
 
     private static async Task<string> SaveCsvAsync(
@@ -126,13 +150,35 @@ public sealed class Worker(
     {
         Directory.CreateDirectory(folderPath);
 
-        string fileName = $"PowerPosition_{londonExtractTime:yyyyMMdd_HHmm}.csv";
-        string finalPath = Path.Combine(folderPath, fileName);
-        string tempPath = Path.Combine(folderPath, $".{fileName}.{Guid.NewGuid():N}.tmp");
+        string fileStem = $"PowerPosition_{londonExtractTime:yyyyMMdd_HHmm}";
+        string tempPath = Path.Combine(folderPath, $".{fileStem}.{Guid.NewGuid():N}.tmp");
 
-        await File.WriteAllTextAsync(tempPath, csvContent, Encoding.UTF8, cancellationToken);
+        try
+        {
+            await File.WriteAllTextAsync(tempPath, csvContent, Encoding.UTF8, cancellationToken);
 
-        File.Move(tempPath, finalPath, overwrite: true);
-        return finalPath;
+            for (int collision = 0; ; collision++)
+            {
+                string suffix = collision == 0 ? string.Empty : $"_{collision:D2}";
+                string finalPath = Path.Combine(folderPath, $"{fileStem}{suffix}.csv");
+
+                try
+                {
+                    File.Move(tempPath, finalPath);
+                    return finalPath;
+                }
+                catch (IOException) when (File.Exists(finalPath))
+                {
+                    // Preserve an existing extract rather than silently replacing it.
+                }
+            }
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                File.Delete(tempPath);
+            }
+        }
     }
 }

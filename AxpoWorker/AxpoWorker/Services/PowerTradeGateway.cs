@@ -19,7 +19,7 @@ namespace AxpoWorker.Services
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return _powerService.GetTradesAsync(date);
+            return _powerService.GetTradesAsync(date).WaitAsync(cancellationToken);
         }
     }
 }

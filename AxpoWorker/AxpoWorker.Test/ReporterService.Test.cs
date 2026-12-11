@@ -7,21 +7,21 @@ namespace AxpoWorker.Test
 {
     public class ReportServiceTest
     {
-
         private readonly Mock<IPowerTradeGateway> _mockTradeGateway = new();
         private readonly Mock<ILogger<ReportService>> _mockLogger = new();
-
-        private readonly ReportService _SUT;
+        private readonly ReportService _sut;
 
         public ReportServiceTest()
         {
-            _SUT = new ReportService(_mockTradeGateway.Object, _mockLogger.Object);
+            _sut = new ReportService(_mockTradeGateway.Object, _mockLogger.Object);
         }
-        #region private helper
-        private static PowerTrade CreatePowerTrade(DateTime date, params (int period, double volume)[] overrides)
-        {
-            var trade = PowerTrade.Create(date, 24);
 
+        private static PowerTrade CreatePowerTrade(
+            DateTime date,
+            int periodCount,
+            params (int period, double volume)[] overrides)
+        {
+            var trade = PowerTrade.Create(date, periodCount);
             foreach (var (period, volume) in overrides)
             {
                 trade.Periods[period - 1].SetVolume(volume);
@@ -30,110 +30,106 @@ namespace AxpoWorker.Test
             return trade;
         }
 
-        #endregion
-
-        #region Tests
-        [Theory]
-        [InlineData(100d, 150d, 250d)]
-        [InlineData(50d, 75d, 125d)]
-        public async Task GetReport_WhenMultipleTradesExist_AggregatesVolumesPerHourStartingAt2300(double firstPeriodVolumeTrade1, double firstPeriodVolumeTrade2, double expectedVolumePeriod1)
-        {
-            // Arrange
-            var date = new DateTime(2014, 12, 20);
-            var trade1 = CreatePowerTrade(date, (1, firstPeriodVolumeTrade1), (2, 50d));
-            var trade2 = CreatePowerTrade(date, (1, firstPeriodVolumeTrade2), (2, 50d));
-
-            _mockTradeGateway
-                .Setup(g => g.GetTradesAsync(date))
-                .ReturnsAsync([trade1, trade2]);
-
-            // Act
-            var result = await _SUT.GetReportAsync(date);
-
-            // Assert
-            Assert.Equal(24, result.Count);
-            Assert.Equal("23:00", result[0].LocalTime);
-            Assert.Equal(expectedVolumePeriod1, result[0].Volume);
-        }
-
         [Fact]
-        public async Task GetReport_MapsPeriod1To2300AndPeriod2To0000AndPeriod24To2200()
+        public async Task GetReport_AggregatesNormalTradingDayAndKeepsPeriodIdentity()
         {
-            // Arrange
-            var date = new DateTime(2014, 12, 20);
-            var trade1 = CreatePowerTrade(date, (1, 100d), (2, 50d));
-            var trade2 = CreatePowerTrade(date, (1, 200d), (2, 50d));
-
+            var date = new DateTime(2025, 1, 15);
+            var firstTrade = CreatePowerTrade(date, 24, (1, 100d), (24, 10d));
+            var secondTrade = CreatePowerTrade(date, 24, (1, 50d));
             _mockTradeGateway
-                .Setup(g => g.GetTradesAsync(date))
-                .ReturnsAsync([trade1, trade2]);
+                .Setup(g => g.GetTradesAsync(date, It.IsAny<CancellationToken>()))
+                .ReturnsAsync([firstTrade, secondTrade]);
 
-            // Act
-            var result = await _SUT.GetReportAsync(date);
+            var result = await _sut.GetReportAsync(date);
 
-            // Assert
+            Assert.Equal(24, result.Count);
+            Assert.Equal(Enumerable.Range(1, 24), result.Select(position => position.Period));
             Assert.Equal("23:00", result[0].LocalTime);
             Assert.Equal("00:00", result[1].LocalTime);
             Assert.Equal("22:00", result[23].LocalTime);
+            Assert.Equal(150d, result[0].Volume);
+            Assert.Equal(10d, result[23].Volume);
         }
 
         [Fact]
-        public async Task GetReport_WhenNoTradesReturned_Returns24HoursWithZeroVolume()
+        public async Task GetReport_OnSpringDstDayReturns23PeriodsAndSkipsMissingLocalHour()
         {
-            // Arrange
-            var date = new DateTime(2014, 12, 20);
-
+            var date = new DateTime(2025, 3, 30);
+            var trade = CreatePowerTrade(date, 23, (3, 100d), (4, 200d));
             _mockTradeGateway
-                .Setup(g => g.GetTradesAsync(date))
-                .ReturnsAsync([]);
+                .Setup(g => g.GetTradesAsync(date, It.IsAny<CancellationToken>()))
+                .ReturnsAsync([trade]);
 
-            // Act
-            var result = await _SUT.GetReportAsync(date);
+            var result = await _sut.GetReportAsync(date);
 
-            // Assert
-            Assert.Equal(24, result.Count);
-            Assert.True(result.All(r => r.Volume == 0));
+            Assert.Equal(23, result.Count);
+            Assert.Equal(Enumerable.Range(1, 23), result.Select(position => position.Period));
+            Assert.Equal(new[] { "23:00", "00:00", "02:00", "03:00" },
+                result.Take(4).Select(position => position.LocalTime));
+            Assert.DoesNotContain(result, position => position.LocalTime == "01:00");
+            Assert.Equal(100d, result[2].Volume);
+            Assert.Equal(200d, result[3].Volume);
+            Assert.Equal("22:00", result[^1].LocalTime);
         }
 
         [Fact]
-        public async Task GetReport_WhenTradesCancelOutToZero_PreservesZeroVolumeEntry()
+        public async Task GetReport_OnAutumnDstDayKeepsBothDistinctOneOclockPeriods()
         {
-            // Arrange
-            var date = new DateTime(2014, 12, 20);
-            var trade1 = CreatePowerTrade(date, (1, 100d), (2, 50d));
-            var trade2 = CreatePowerTrade(date, (1, -100d), (2, -50d));
-
+            var date = new DateTime(2025, 10, 26);
+            var trade = CreatePowerTrade(date, 25, (3, 100d), (4, 200d));
             _mockTradeGateway
-                .Setup(g => g.GetTradesAsync(date))
-                .ReturnsAsync([trade1, trade2]);
+                .Setup(g => g.GetTradesAsync(date, It.IsAny<CancellationToken>()))
+                .ReturnsAsync([trade]);
 
-            // Act
-            var result = await _SUT.GetReportAsync(date);
+            var result = await _sut.GetReportAsync(date);
 
-            // Assert
-            Assert.Equal(24, result.Count);
+            Assert.Equal(25, result.Count);
+            Assert.Equal(Enumerable.Range(1, 25), result.Select(position => position.Period));
+            var repeatedHour = result.Where(position => position.LocalTime == "01:00").ToArray();
+            Assert.Equal(2, repeatedHour.Length);
+            Assert.Equal(new[] { 3, 4 }, repeatedHour.Select(position => position.Period));
+            Assert.Equal(new[] { 100d, 200d }, repeatedHour.Select(position => position.Volume));
             Assert.Equal("23:00", result[0].LocalTime);
-            Assert.Equal(0, result[0].Volume);
+            Assert.Equal("22:00", result[^1].LocalTime);
+        }
+
+        [Theory]
+        [InlineData(2025, 1, 15, 24)]
+        [InlineData(2025, 3, 30, 23)]
+        [InlineData(2025, 10, 26, 25)]
+        public async Task GetReport_WithNoTradesReturnsAllExpectedPeriods(
+            int year,
+            int month,
+            int day,
+            int expectedPeriodCount)
+        {
+            var date = new DateTime(year, month, day);
+            _mockTradeGateway
+                .Setup(g => g.GetTradesAsync(date, It.IsAny<CancellationToken>()))
+                .ReturnsAsync([]);
+
+            var result = await _sut.GetReportAsync(date);
+
+            Assert.Equal(expectedPeriodCount, result.Count);
+            Assert.All(result, position => Assert.Equal(0d, position.Volume));
+            Assert.Equal(Enumerable.Range(1, expectedPeriodCount), result.Select(position => position.Period));
+            Assert.Equal("23:00", result[0].LocalTime);
+            Assert.Equal("22:00", result[^1].LocalTime);
         }
 
         [Fact]
-        public async Task GetReport_RequestsTradesForTheSpecifiedDate()
+        public async Task GetReport_RequestsTradesForTheSpecifiedTradingDate()
         {
-            // Arrange
             var date = new DateTime(2025, 5, 17);
-
             _mockTradeGateway
-                .Setup(g => g.GetTradesAsync(date))
+                .Setup(g => g.GetTradesAsync(date, It.IsAny<CancellationToken>()))
                 .ReturnsAsync([]);
 
-            // Act
-            await _SUT.GetReportAsync(date);
+            await _sut.GetReportAsync(date);
 
-            // Assert
             _mockTradeGateway.Verify(
-                g => g.GetTradesAsync(date),
+                g => g.GetTradesAsync(date, It.IsAny<CancellationToken>()),
                 Times.Once);
         }
-        #endregion
     }
 }
